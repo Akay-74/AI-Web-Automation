@@ -4,6 +4,24 @@ All notable changes to the AI Web Automation Agent project will be documented in
 
 ## [Unreleased]
 
+### Performance (perf-and-miniwob)
+- Page reading is one `page.evaluate` per step instead of four.
+- After an action the agent waits for DOMContentLoaded and a short DOM-quiet
+  window, not the `load` event: opening a page with a slow 3 s image went from
+  3.3 s to 0.2 s. A click that starts a navigation now waits for the new
+  document instead of reading the old one.
+- On pages with more than 200 clickable elements, form fields and on-screen
+  elements are kept first, so a search box below hundreds of links is visible
+  to the planner. Page text has its own share of the prompt.
+- The planner can return a short batch of same-page actions ("then"), so a
+  login form costs one model call instead of three. `MAX_ACTIONS_PER_DECISION=1`
+  turns it off.
+- New settings: `LLM_REASONING_EFFORT`, `BROWSER_CDP_URL` (e.g. Lightpanda),
+  `BROWSER_EXECUTABLE_PATH`, `SCREENCAST_ENABLED`, `DOM_QUIET_MS`,
+  `DOM_QUIET_CAP_MS`, `SETTLE_TIMEOUT_MS`.
+- Every run result carries per-phase timings.
+- `backend/bench/`: MiniWoB++ benchmark harness and a browser-side profiler.
+
 ### Added
 - **Validation Layer**: Introduced `backend/app/services/agent/validator.py` to parse constraints (GPU model, brand, price limit) from user goals and deterministically validate extracted items, appending a `validation_reason` string.
 - **Backend Task Execution Fallback**: Added `_run_agent_background` in `backend/app/api/routes/tasks.py` that bypasses Redis and runs the `AgentLoop` as a FastAPI background task if Redis is unreachable (ideal for local SQLite dev).

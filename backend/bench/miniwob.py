@@ -108,7 +108,23 @@ def serve(directory: str) -> tuple[str, http.server.ThreadingHTTPServer]:
     return f"http://127.0.0.1:{server.server_address[1]}/miniwob/", server
 
 
-async def run_episode(base_url: str, task: str, seed: int, planner=None) -> dict:
+class Throttle:
+    """Keeps model calls under a requests-per-minute limit (free API tiers)."""
+
+    def __init__(self, rpm: float):
+        self.interval = 60.0 / rpm if rpm > 0 else 0.0
+        self._next = 0.0
+
+    async def wait(self) -> None:
+        if not self.interval:
+            return
+        now = time.monotonic()
+        if now < self._next:
+            await asyncio.sleep(self._next - now)
+        self._next = max(now, self._next) + self.interval
+
+
+async def run_episode(base_url: str, task: str, seed: int, planner=None, throttle: Optional[Throttle] = None) -> dict:
     from app.services.agent.loop import AgentLoop
 
     url = f"{base_url}{task}.html"
@@ -135,6 +151,14 @@ async def run_episode(base_url: str, task: str, seed: int, planner=None) -> dict
     agent = AgentLoop(task_id=str(uuid.uuid4()), goal="", prepare=prepare, is_done=is_done, sandboxed=True)
     if planner is not None:
         agent.planner = planner
+    if throttle is not None:
+        decide = agent.planner.decide_next_action
+
+        async def throttled(**kwargs):
+            await throttle.wait()
+            return await decide(**kwargs)
+
+        agent.planner.decide_next_action = throttled
 
     # Read the reward before the loop closes the browser.
     reward_box: dict = {}
@@ -165,6 +189,10 @@ async def run_episode(base_url: str, task: str, seed: int, planner=None) -> dict
         "env_done": bool(reward_box.get("done")),
         "reason": reward_box.get("reason"),
         "agent_status": result.get("status"),
+        # A model call that failed (rate limit, network) says nothing about the
+        # agent; such episodes are not saved, so --resume runs them again.
+        "infra_error": str(result.get("summary", "")).startswith("Planner failed"),
+        "llm_calls": sum(1 for t in agent.timings if "decide_s" in t),
         "steps": result.get("timing", {}).get("steps", 0),
         "timing": result.get("timing", {}),
         "wall_s": round(wall, 2),
@@ -182,6 +210,7 @@ def summarize(rows: list[dict]) -> dict:
         "successes": ok,
         "success_rate": round(ok / n, 4) if n else 0.0,
         "mean_steps": round(statistics.mean(steps), 2),
+        "mean_llm_calls": round(statistics.mean([r.get("llm_calls", 0) for r in rows] or [0]), 2),
         "mean_wall_s": round(statistics.mean(walls), 2),
         "median_wall_s": round(statistics.median(walls), 2),
     }
@@ -200,15 +229,22 @@ async def main_async(args) -> None:
         rows = json.loads(out.read_text()).get("episodes", [])
     done_keys = {(r["task"], r["seed"]) for r in rows}
 
+    throttle = Throttle(args.rpm)
+    errors = 0
     for task in tasks:
         for i in range(args.seeds):
             seed = rng.randint(0, 1_000_000)
             if (task, seed) in done_keys:
                 continue
-            row = await run_episode(base_url, task, seed)
+            row = await run_episode(base_url, task, seed, throttle=throttle)
+            if row["infra_error"]:
+                errors += 1
+                print(f"SKIP {task} seed={seed}: model call failed, rerun with --resume", flush=True)
+                continue
             rows.append(row)
             mark = "PASS" if row["success"] else "fail"
-            print(f"{mark} {task} seed={seed} steps={row['steps']} {row['wall_s']}s", flush=True)
+            print(f"{mark} {task} seed={seed} steps={row['steps']} llm_calls={row['llm_calls']} "
+                  f"{row['wall_s']}s", flush=True)
             out.write_text(json.dumps({
                 "model": settings.chat_model,
                 "summary": summarize(rows),
@@ -216,7 +252,7 @@ async def main_async(args) -> None:
             }, indent=2))
 
     server.shutdown()
-    print(json.dumps({"model": settings.chat_model, **summarize(rows)}, indent=2))
+    print(json.dumps({"model": settings.chat_model, **summarize(rows), "skipped_for_errors": errors}, indent=2))
 
 
 def main() -> None:
@@ -227,6 +263,7 @@ def main() -> None:
     parser.add_argument("--seed-base", type=int, default=0, help="makes the episode seeds repeatable")
     parser.add_argument("--out", default="miniwob_results.json")
     parser.add_argument("--resume", action="store_true", help="skip episodes already in --out")
+    parser.add_argument("--rpm", type=float, default=0, help="max model calls per minute (0 = no limit)")
     args = parser.parse_args()
     os.environ.setdefault("SCREENCAST_ENABLED", "false")
     asyncio.run(main_async(args))
