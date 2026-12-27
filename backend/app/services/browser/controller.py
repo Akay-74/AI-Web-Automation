@@ -20,9 +20,8 @@ from playwright.async_api import (
 )
 
 from app.config import get_settings
-from app.services.browser.state import BrowserState, InteractiveElement, TabInfo
+from app.services.browser.state import BrowserState, InteractiveElement, PageStructure, TabInfo
 from app.services.perception.element_mapper import ElementMapper
-from app.services.perception.page_observer import extract_page_outline
 
 logger = structlog.get_logger()
 
@@ -64,11 +63,14 @@ _CAPTCHA_DOM_JS = """() => {
 }"""
 
 
-async def detect_captcha(page: Optional[Page]) -> Optional[str]:
+async def detect_captcha(page: Optional[Page], state: Optional[BrowserState] = None) -> Optional[str]:
     """Return the CAPTCHA type if a *visible* challenge is up, else None.
 
     Deliberately ignores the invisible reCAPTCHA v3 badge, which is present on
     a large share of the web and is not a challenge.
+
+    When *state* came from ``get_browser_state`` the DOM part was already read
+    in the same pass, so only the frame URLs (held locally) are checked.
     """
     if not page:
         return None
@@ -84,6 +86,8 @@ async def detect_captcha(page: Optional[Page]) -> Optional[str]:
             if "challenges.cloudflare.com" in url and "interactive" in url:
                 return "turnstile"
 
+        if state is not None and state.signals_read:
+            return state.captcha_hint
         return await page.evaluate(_CAPTCHA_DOM_JS)
     except Exception as e:
         # A detection failure must not kill the step that triggered it.
@@ -268,12 +272,22 @@ class BrowserController:
             "timezone_id": "America/New_York",
         }
 
-        if self._user_data_dir:
+        if self._settings.browser_cdp_url:
+            # A browser someone else started (Lightpanda, a remote Chrome).
+            # It owns its own flags, so only the context options apply.
+            logger.info("Connecting to CDP browser", url=self._settings.browser_cdp_url)
+            self._browser = await self._playwright.chromium.connect_over_cdp(
+                self._settings.browser_cdp_url
+            )
+            self._context = await self._browser.new_context(**context_options)
+            self._page = await self._context.new_page()
+        elif self._user_data_dir:
             logger.info("Launching persistent browser profile", user_data_dir=self._user_data_dir)
             self._context = await self._playwright.chromium.launch_persistent_context(
                 user_data_dir=self._user_data_dir,
                 headless=self._headless,
                 args=launch_args,
+                executable_path=self._settings.browser_executable_path,
                 **context_options,
             )
             self._page = (
@@ -285,6 +299,7 @@ class BrowserController:
             self._browser = await self._playwright.chromium.launch(
                 headless=self._headless,
                 args=launch_args,
+                executable_path=self._settings.browser_executable_path,
             )
             self._context = await self._browser.new_context(**context_options)
             self._page = await self._context.new_page()
@@ -377,29 +392,40 @@ class BrowserController:
     # ------------------------------------------------------------------
 
     async def get_browser_state(self) -> BrowserState:
-        """Re-read the page: elements, outline, tabs."""
+        """Re-read the page: elements, outline, tabs, and hand-over signals.
+
+        One evaluate on the active page reads everything; other tabs only
+        cost a title lookup each, run concurrently.
+        """
         if not self._page:
             return BrowserState()
 
-        elements = await self.element_mapper.map_elements(self._page)
-        outline = await extract_page_outline(self._page)
+        snap = await self.element_mapper.snapshot(self._page)
+        if snap is None:
+            # Mid-navigation: wait for the new document and read it once more.
+            await self._settle()
+            snap = await self.element_mapper.snapshot(self._page)
+        snap = snap or {}
 
+        titles = await asyncio.gather(*(
+            _safe_title(p) for idx, p in enumerate(self._pages) if idx != self._active_tab
+        ))
+        title_iter = iter(titles)
         open_tabs = []
         for idx, p in enumerate(self._pages):
-            open_tabs.append(TabInfo(
-                tab_id=idx,
-                title=await _safe_title(p),
-                url=p.url,
-                active=(idx == self._active_tab),
-            ))
+            title = snap.get("title", "") if idx == self._active_tab else next(title_iter)
+            open_tabs.append(TabInfo(tab_id=idx, title=title, url=p.url, active=(idx == self._active_tab)))
 
         return BrowserState(
             active_tab=self._active_tab,
             open_tabs=open_tabs,
             current_url=self._page.url,
-            page_title=await _safe_title(self._page),
-            page_structure=outline,
-            interactive_elements=elements,
+            page_title=snap.get("title", ""),
+            page_structure=PageStructure(**snap["outline"]) if snap.get("outline") else None,
+            interactive_elements=self.element_mapper.elements,
+            captcha_hint=snap.get("captcha"),
+            pause_hint=snap.get("pause"),
+            signals_read=bool(snap),
         )
 
     def resolve_element(self, params: dict) -> Optional[InteractiveElement]:
@@ -473,23 +499,43 @@ class BrowserController:
             )
             # Let a client-side redirect land before anyone maps this page's
             # elements, or every id is stale the moment it is handed over.
-            await self._settle()
+            await self._settle(timeout=self._settings.settle_timeout_ms)
             logger.info("Navigated", requested=url[:80], landed=self._page.url[:80])
             return {"success": True, "url": self._page.url}
         except Exception as e:
             logger.warning("Navigation failed", url=url[:120], error=str(e)[:200])
             return {"success": False, "error": str(e)[:300]}
 
-    async def _settle(self, timeout: int = 4000) -> None:
-        """Wait briefly for the page to stop moving. Never raises."""
+    async def _settle(self, timeout: int = 4000, started_navigation: Optional["_NavWatch"] = None) -> None:
+        """Wait until the page is ready to be read again. Never raises.
+
+        Ready means: if the action started a navigation, the new document has
+        parsed (DOMContentLoaded), and then the DOM has stopped changing for a
+        moment. It does not wait for the ``load`` event, which on real sites
+        waits for every image, ad and tracker and was costing up to 4 s per
+        step while telling the agent nothing about the page it reads.
+        """
+        page = self._page
         try:
-            await self._page.wait_for_load_state("load", timeout=timeout)
+            if started_navigation is not None:
+                # A navigation is known to be under way, so wait for its
+                # document as long as a page load may take.
+                await started_navigation.wait_commit(self._settings.browser_timeout_ms / 1000)
+            await page.wait_for_load_state("domcontentloaded", timeout=timeout)
         except Exception:
             pass
         try:
-            await self._page.wait_for_timeout(300)
+            cap = min(timeout, self._settings.dom_quiet_cap_ms)
+            await page.evaluate(_DOM_QUIET_JS, [self._settings.dom_quiet_ms, cap])
         except Exception:
-            pass
+            # The page navigated while we watched it; give the new one a beat.
+            try:
+                await page.wait_for_load_state("domcontentloaded", timeout=timeout)
+            except Exception:
+                pass
+
+    def _watch_navigation(self) -> "_NavWatch":
+        return _NavWatch(self._page)
 
     async def _click(self, params: dict) -> dict:
         selector = self._selector_for(params)
@@ -503,6 +549,7 @@ class BrowserController:
         except Exception:
             box = None
 
+        nav = self._watch_navigation()
         try:
             if box:
                 x = box["x"] + box["width"] / 2 + random.uniform(-2, 2)
@@ -512,10 +559,11 @@ class BrowserController:
             else:
                 await locator.click(timeout=timeout)
         except Exception as e:
+            nav.stop()
             logger.warning("Click failed", selector=selector[:60], error=str(e)[:200])
             return {"success": False, "error": str(e)[:300]}
 
-        await self._settle()
+        await self._settle(timeout=self._settings.settle_timeout_ms, started_navigation=await nav.started())
         logger.info("Clicked", selector=selector[:60])
         return {"success": True, "url": self._page.url}
 
@@ -533,8 +581,9 @@ class BrowserController:
             await locator.fill(text, timeout=self._settings.action_timeout_ms)
 
             if params.get("submit"):
+                nav = self._watch_navigation()
                 await locator.press("Enter", timeout=self._settings.action_timeout_ms)
-                await self._settle(timeout=10000)
+                await self._settle(timeout=10000, started_navigation=await nav.started())
         except Exception as e:
             logger.warning("Type failed", selector=selector[:60], error=str(e)[:200])
             return {"success": False, "error": str(e)[:300]}
@@ -553,19 +602,23 @@ class BrowserController:
         selector = self._selector_for(params)
         if not selector:
             return {"success": False, "error": "select needs a valid element_id"}
+        nav = self._watch_navigation()
         await self._page.locator(selector).first.select_option(
             str(params.get("value", "")),
             timeout=self._settings.action_timeout_ms,
         )
-        await self._settle()
+        await self._settle(timeout=self._settings.settle_timeout_ms, started_navigation=await nav.started())
         return {"success": True}
 
     async def _keypress(self, key: str) -> dict:
+        nav = self._watch_navigation()
         await self._page.keyboard.press(key)
-        return {"success": True}
+        await self._settle(timeout=self._settings.settle_timeout_ms, started_navigation=await nav.started())
+        return {"success": True, "url": self._page.url}
 
     async def _back(self) -> dict:
-        await self._page.go_back(timeout=self._settings.browser_timeout_ms)
+        await self._page.go_back(timeout=self._settings.browser_timeout_ms, wait_until="domcontentloaded")
+        await self._settle(timeout=self._settings.settle_timeout_ms)
         return {"success": True, "url": self._page.url}
 
     async def _scroll(self, direction: str, amount: int) -> dict:
@@ -709,6 +762,77 @@ class BrowserController:
     def resume_after_captcha(self) -> None:
         """Unblock the agent — the human says the CAPTCHA is solved."""
         self._captcha_event.set()
+
+
+# Resolves once the DOM has gone ``quietMs`` without a change, or after
+# ``capMs`` at most (carousels and tickers never go quiet).
+_DOM_QUIET_JS = """([quietMs, capMs]) => new Promise((resolve) => {
+    if (!document.body) { resolve(false); return; }
+    let timer = null;
+    const done = (quiet) => { obs.disconnect(); clearTimeout(timer); clearTimeout(cap); resolve(quiet); };
+    const arm = () => { clearTimeout(timer); timer = setTimeout(() => done(true), quietMs); };
+    const obs = new MutationObserver(arm);
+    obs.observe(document.body, { childList: true, subtree: true, characterData: true });
+    const cap = setTimeout(() => done(false), capMs);
+    arm();
+})"""
+
+
+class _NavWatch:
+    """Notices whether an action started a main-frame navigation.
+
+    Without this, a wait right after clicking a link sees the *old* document,
+    which is already loaded, returns at once, and the agent reads a page that
+    is about to disappear.
+    """
+
+    def __init__(self, page: Page):
+        self._page = page
+        self._started = asyncio.Event()
+        self._committed = asyncio.Event()
+        self._on_request = self._handle_request
+        self._on_nav = self._handle_nav
+        page.on("request", self._on_request)
+        page.on("framenavigated", self._on_nav)
+
+    def _handle_request(self, request) -> None:
+        try:
+            if request.is_navigation_request() and request.frame == self._page.main_frame:
+                self._started.set()
+        except Exception:
+            pass
+
+    def _handle_nav(self, frame) -> None:
+        if frame == self._page.main_frame:
+            self._started.set()
+            self._committed.set()
+
+    async def started(self, grace: float = 0.06) -> Optional["_NavWatch"]:
+        """Give the page a moment to start navigating; self if it did."""
+        if not self._started.is_set():
+            try:
+                await asyncio.wait_for(self._started.wait(), grace)
+            except asyncio.TimeoutError:
+                pass
+        if self._started.is_set():
+            return self
+        self.stop()
+        return None
+
+    async def wait_commit(self, timeout: float) -> None:
+        try:
+            await asyncio.wait_for(self._committed.wait(), timeout)
+        except asyncio.TimeoutError:
+            pass
+        finally:
+            self.stop()
+
+    def stop(self) -> None:
+        for event, handler in (("request", self._on_request), ("framenavigated", self._on_nav)):
+            try:
+                self._page.remove_listener(event, handler)
+            except Exception:
+                pass
 
 
 async def _safe_title(page: Page) -> str:

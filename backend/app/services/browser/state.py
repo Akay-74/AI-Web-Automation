@@ -29,6 +29,7 @@ class InteractiveElement(BaseModel):
     href: Optional[str] = None
     selector: str = ""  # CSS selector, used for execution only
     enabled: bool = True
+    checked: Optional[bool] = None  # checkboxes and radios
 
 
 class PageStructure(BaseModel):
@@ -47,6 +48,11 @@ class BrowserState(BaseModel):
     page_title: str = ""
     page_structure: Optional[PageStructure] = None
     interactive_elements: list[InteractiveElement] = Field(default_factory=list)
+    # Read in the same pass as the elements, so the loop does not have to go
+    # back to the page to ask. None means "not read"; the detectors then ask.
+    captcha_hint: Optional[str] = None
+    pause_hint: Optional[dict] = None
+    signals_read: bool = False
 
     def element_by_id(self, element_id: int) -> Optional[InteractiveElement]:
         for el in self.interactive_elements:
@@ -54,8 +60,18 @@ class BrowserState(BaseModel):
                 return el
         return None
 
-    def summary_for_llm(self, max_elements: int = 100, max_chars: int = 6000) -> str:
-        """Compact text description for the planner prompt."""
+    def summary_for_llm(
+        self,
+        max_elements: int = 100,
+        max_chars: int = 6000,
+        max_text_chars: int = 2500,
+    ) -> str:
+        """Compact text description for the planner prompt.
+
+        Elements and page text get separate budgets. Cutting the whole string
+        at the end used to drop the visible text entirely on a page with a
+        hundred links, so the model could click but not read.
+        """
         parts = [
             f"URL: {self.current_url or 'about:blank'}",
             f"Title: {self.page_title}",
@@ -67,18 +83,33 @@ class BrowserState(BaseModel):
             )
             parts.append(f"Tabs: {tabs}  (* = active)")
 
+        ps = self.page_structure
+        # Room kept back for headings and page text, so elements cannot crowd
+        # them out.
+        reserved = 0
+        if ps:
+            reserved += min(len(ps.text_preview), max_text_chars, max_chars // 3)
+            reserved += sum(min(len(h.get("text", "")), 100) + 8 for h in ps.headings[:10])
+        element_budget = max_chars - reserved - 40
+
         if self.interactive_elements:
             shown = self.interactive_elements[:max_elements]
             parts.append(f"\n## Interactive elements ({len(shown)} of {len(self.interactive_elements)})")
-            parts.extend(_describe_element(el) for el in shown)
+            used = sum(len(p) + 1 for p in parts)
+            for el in shown:
+                line = _describe_element(el)
+                if used + len(line) > element_budget:
+                    parts.append("  ... (more elements cut)")
+                    break
+                parts.append(line)
+                used += len(line) + 1
 
-        ps = self.page_structure
         if ps:
             if ps.headings:
                 parts.append("\n## Headings")
                 parts.extend(f"  {h.get('level', 'h?')}: {h.get('text', '')[:100]}" for h in ps.headings[:10])
             if ps.text_preview:
-                parts.append(f"\n## Visible text\n{ps.text_preview[:2500]}")
+                parts.append(f"\n## Visible text\n{ps.text_preview[:max_text_chars]}")
 
         return "\n".join(parts)[:max_chars]
 
@@ -98,6 +129,8 @@ def _describe_element(el: InteractiveElement) -> str:
         desc += f' value="{el.value[:30]}"'
     if el.href and el.tag == "a":
         desc += f" href={el.href[:60]}"
+    if el.checked is not None:
+        desc += " [checked]" if el.checked else " [unchecked]"
     if not el.enabled:
         desc += " [disabled]"
     return desc

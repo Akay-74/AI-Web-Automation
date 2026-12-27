@@ -99,10 +99,10 @@ def decision(action, params=None, description=None):
 @pytest.fixture
 def quiet_page(monkeypatch):
     """No CAPTCHA and no credential prompt on the page."""
-    async def no_captcha(page):
+    async def no_captcha(page, state=None):
         return None
 
-    async def no_triggers(page):
+    async def no_triggers(page, state=None):
         return AutoPauseResult()
 
     monkeypatch.setattr(loop_module, "detect_captcha", no_captcha)
@@ -490,10 +490,10 @@ async def test_cancellation_stops_the_loop(monkeypatch, quiet_page):
 
 @pytest.mark.asyncio
 async def test_a_credential_prompt_pauses_for_the_human(monkeypatch):
-    async def no_captcha(page):
+    async def no_captcha(page, state=None):
         return None
 
-    async def login_page(page):
+    async def login_page(page, state=None):
         return AutoPauseResult(True, "login_page", "A password field is on screen")
 
     monkeypatch.setattr(loop_module, "detect_captcha", no_captcha)
@@ -518,11 +518,11 @@ async def test_a_handover_forces_a_fresh_observation(monkeypatch):
     """After a CAPTCHA is cleared the page has moved, so the old view is void."""
     captcha_seen = {"n": 0}
 
-    async def captcha_once(page):
+    async def captcha_once(page, state=None):
         captcha_seen["n"] += 1
         return "recaptcha" if captcha_seen["n"] == 1 else None
 
-    async def no_triggers(page):
+    async def no_triggers(page, state=None):
         return AutoPauseResult()
 
     monkeypatch.setattr(loop_module, "detect_captcha", captcha_once)
@@ -549,10 +549,10 @@ async def test_a_handover_forces_a_fresh_observation(monkeypatch):
 @pytest.mark.asyncio
 async def test_cancelling_a_paused_task_unwinds_it(monkeypatch):
     """Cancel must release a loop that is blocked waiting on a human."""
-    async def no_captcha(page):
+    async def no_captcha(page, state=None):
         return None
 
-    async def login_page(page):
+    async def login_page(page, state=None):
         return AutoPauseResult(True, "login_page", "A password field is on screen")
 
     monkeypatch.setattr(loop_module, "detect_captcha", no_captcha)
@@ -641,3 +641,122 @@ async def test_screencast_frames_are_emitted_without_a_feed_line(monkeypatch, qu
     assert frame["raw_event"]["image"] == "BASE64DATA"
     assert frame["raw_event"]["format"] == "jpeg"
     assert "ui_event" not in frame  # must not spam the execution feed
+
+
+def batch(first, *rest):
+    return {**first, "then": list(rest)}
+
+
+@pytest.mark.asyncio
+async def test_a_batch_fills_a_form_with_one_planner_call(monkeypatch, quiet_page):
+    agent, browser, planner, _ = build_agent(
+        monkeypatch,
+        decisions=[
+            batch(
+                decision("type", {"element_id": 0, "text": "ada"}),
+                decision("type", {"element_id": 0, "text": "lovelace"}),
+                decision("click", {"element_id": 1}),
+            ),
+            decision("finish", {"result": "done"}),
+        ],
+    )
+
+    result = await agent.run()
+
+    assert result["status"] == "completed"
+    assert [a for a, _ in browser.executed] == ["type", "type", "click"]
+    # One call for the batch, one for finish; the page was read twice.
+    assert len(planner.prompts) == 2
+    assert browser.observations == 2
+
+
+@pytest.mark.asyncio
+async def test_a_batch_ends_after_a_click(monkeypatch, quiet_page):
+    agent, browser, planner, _ = build_agent(
+        monkeypatch,
+        decisions=[
+            batch(
+                decision("click", {"element_id": 1}),
+                decision("type", {"element_id": 0, "text": "too soon"}),
+            ),
+            decision("finish", {"result": "done"}),
+        ],
+    )
+
+    await agent.run()
+
+    assert [a for a, _ in browser.executed] == ["click"]
+    dropped = [h for h in agent.history if h["action"] == "batch"]
+    assert dropped and "decide again" in dropped[0]["error"]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_action_drops_the_rest_of_the_batch(monkeypatch, quiet_page):
+    browser = FakeBrowser(execute_results=[{"success": False, "error": "not editable"}])
+    agent, browser, planner, _ = build_agent(
+        monkeypatch,
+        browser=browser,
+        decisions=[
+            batch(
+                decision("type", {"element_id": 0, "text": "a"}),
+                decision("click", {"element_id": 1}),
+            ),
+            decision("finish", {"result": "done"}),
+        ],
+    )
+
+    await agent.run()
+
+    assert [a for a, _ in browser.executed] == ["type"]
+
+
+@pytest.mark.asyncio
+async def test_batching_can_be_turned_off(monkeypatch, quiet_page):
+    agent, browser, planner, _ = build_agent(
+        monkeypatch,
+        decisions=[
+            batch(decision("type", {"element_id": 0, "text": "a"}), decision("click", {"element_id": 1})),
+            decision("finish", {"result": "done"}),
+        ],
+        settings_overrides={"max_actions_per_decision": 1},
+    )
+
+    await agent.run()
+
+    assert [a for a, _ in browser.executed] == ["type"]
+
+
+@pytest.mark.asyncio
+async def test_sandbox_skips_approval_only_on_local_pages(monkeypatch, quiet_page):
+    browser = FakeBrowser()
+    browser.url = "https://shop.example.com"
+    agent, browser, _, events = build_agent(
+        monkeypatch,
+        browser=browser,
+        decisions=[
+            decision("click", {"element_id": 1}, "Place the order"),
+            decision("finish", {"result": "stopped"}),
+        ],
+        settings_overrides={"approval_timeout_seconds": 0.05},
+    )
+    agent._sandboxed = True
+    monkeypatch.setattr(agent.safety, "classify", lambda *a, **k: ActionRisk(True, "places an order", "high"))
+
+    await agent.run()
+
+    # A real site still asks, sandbox or not.
+    assert browser.executed == []
+    assert "approval_requested" in actions_of(events)
+
+
+@pytest.mark.asyncio
+async def test_run_reports_time_per_phase(monkeypatch, quiet_page):
+    agent, _, _, _ = build_agent(
+        monkeypatch,
+        decisions=[decision("scroll", {"direction": "down"}), decision("finish", {"result": "done"})],
+    )
+
+    result = await agent.run()
+
+    assert result["timing"]["steps"] == 2
+    assert {"observe_s", "decide_s", "act_s"} <= set(result["timing"])

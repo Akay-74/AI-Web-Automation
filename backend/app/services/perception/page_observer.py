@@ -98,10 +98,16 @@ _AUTO_PAUSE_JS = """() => {
 }"""
 
 
-async def detect_auto_pause_triggers(page) -> AutoPauseResult:
-    """Detect a page that the human should handle instead of the agent."""
+async def detect_auto_pause_triggers(page, state=None) -> AutoPauseResult:
+    """Detect a page that the human should handle instead of the agent.
+
+    Uses the signal already read by ``get_browser_state`` when *state* has it.
+    """
     try:
-        trigger = await page.evaluate(_AUTO_PAUSE_JS)
+        if state is not None and getattr(state, "signals_read", False):
+            trigger = state.pause_hint
+        else:
+            trigger = await page.evaluate(_AUTO_PAUSE_JS)
     except Exception as e:
         logger.debug("Auto-pause detection failed", error=str(e)[:200])
         return AutoPauseResult()

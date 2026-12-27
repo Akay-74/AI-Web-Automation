@@ -43,9 +43,16 @@ Rules:
 - Call "finish" as soon as the goal is satisfied, or if you are stuck and further actions will not help.
   Be honest with "success": a task you could not complete must report false.
 - Prefer the shortest route. Do not repeat an action that just failed — try a different element or approach.
+- You may batch: when several actions on THIS page do not depend on what the page does in between
+  (filling several fields, ticking several boxes, then one click), put the later ones in "then", in order.
+  Only "type", "select", "hover" and "scroll" may be followed by more actions; a click, keypress,
+  navigate or a "type" with "submit": true must be the last one. Never batch "extract" or "finish".
+  If unsure, send one action.
 
 Respond with ONLY a JSON object:
-{"action": "...", "params": {...}, "description": "what this does, in plain words", "reasoning": "why, in one sentence"}
+{"action": "...", "params": {...}, "description": "what this does, in plain words", "reasoning": "why, in one sentence",
+ "then": [{"action": "...", "params": {...}, "description": "..."}]}
+"then" is optional; leave it out for a single action.
 """
 
 
@@ -87,6 +94,11 @@ class AIPlanner:
             "\nChoose the next action.",
         ])
 
+        extra = {}
+        if settings.llm_reasoning_effort:
+            # Thinking models (Gemini 2.5/3, o-series) spend most of a step's
+            # latency thinking; picking the next click rarely needs it.
+            extra["reasoning_effort"] = settings.llm_reasoning_effort
         response = await self.client.chat.completions.create(
             model=self.model,
             messages=[
@@ -96,6 +108,7 @@ class AIPlanner:
             max_tokens=settings.max_tokens_decision,
             temperature=0.1,
             response_format={"type": "json_object"},
+            **extra,
         )
 
         decision = _parse_decision(response.choices[0].message.content)
@@ -141,16 +154,32 @@ def _parse_decision(content: Optional[str]) -> dict:
         else:
             steps = raw.get("steps")
             if isinstance(steps, list) and steps and isinstance(steps[0], dict):
-                raw = steps[0]
+                raw = {**steps[0], "then": steps[1:]}
 
-    action = raw.get("action")
-    if not isinstance(action, str) or not action:
+    decision = _one_action(raw)
+    if decision is None:
         return _finish_decision("Planner did not name an action")
 
+    then = []
+    for extra in raw.get("then") or []:
+        if not isinstance(extra, dict):
+            break
+        follow = _one_action(extra)
+        if follow is None or follow["action"] in ("finish", "extract"):
+            break
+        then.append(follow)
+    if then:
+        decision["then"] = then
+    return decision
+
+
+def _one_action(raw: dict) -> Optional[dict]:
+    action = raw.get("action")
+    if not isinstance(action, str) or not action:
+        return None
     params = raw.get("params")
     if not isinstance(params, dict):
         params = {}
-
     return {
         "action": action.strip().lower(),
         "params": params,

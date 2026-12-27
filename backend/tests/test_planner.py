@@ -87,3 +87,38 @@ def test_empty_history_says_so():
 def test_history_is_capped():
     history = [{"action": "scroll", "description": f"step {i}", "ok": True} for i in range(50)]
     assert len(_format_history(history, limit=5).splitlines()) == 5
+
+
+def test_batched_actions_come_back_in_then():
+    decision = _parse_decision(json.dumps({
+        "action": "type", "params": {"element_id": 0, "text": "ada"},
+        "then": [
+            {"action": "type", "params": {"element_id": 1, "text": "secret"}},
+            {"action": "click", "params": {"element_id": 2}},
+        ],
+    }))
+    assert decision["action"] == "type"
+    assert [d["action"] for d in decision["then"]] == ["type", "click"]
+
+
+def test_a_batch_stops_at_finish_or_extract():
+    decision = _parse_decision(json.dumps({
+        "action": "type", "params": {"element_id": 0, "text": "x"},
+        "then": [
+            {"action": "click", "params": {"element_id": 1}},
+            {"action": "finish", "params": {}},
+            {"action": "click", "params": {"element_id": 2}},
+        ],
+    }))
+    assert [d["action"] for d in decision["then"]] == ["click"]
+
+
+def test_a_plan_shaped_reply_keeps_its_later_steps_as_a_batch():
+    decision = _parse_decision(json.dumps({
+        "steps": [
+            {"action": "type", "params": {"element_id": 0, "text": "a"}},
+            {"action": "click", "params": {"element_id": 3}},
+        ]
+    }))
+    assert decision["action"] == "type"
+    assert decision["then"][0]["action"] == "click"

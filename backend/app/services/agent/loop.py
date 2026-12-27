@@ -9,8 +9,10 @@ Every event it emits goes through ``_emit`` and out to exactly one sink, so the
 UI, the stored task log, and the agent all agree on what happened.
 """
 
+import time
 from datetime import datetime, timezone
 from typing import Awaitable, Callable, Optional
+from urllib.parse import urlparse
 
 import structlog
 
@@ -46,6 +48,10 @@ _ACTION_LABELS = {
 
 _RESULT_ACTIONS = {"extracted", "task_completed"}
 _ERROR_ACTIONS = {"task_failed", "action_failed", "approval_denied"}
+# Actions after which the page is still the one the planner saw, so the next
+# action of a batch can run without looking again. Anything else (a click, a
+# key press, a navigation) ends the batch.
+_CHAINABLE_ACTIONS = {"type", "select", "hover", "scroll"}
 _BROWSER_ACTIONS = {"navigate", "click", "type", "scroll", "select", "hover", "keypress", "back"}
 
 
@@ -57,10 +63,29 @@ class AgentLoop:
         task_id: str,
         goal: str,
         on_event: Optional[Callable[[dict], Awaitable[None]]] = None,
+        prepare: Optional[Callable[[BrowserController], Awaitable[Optional[str]]]] = None,
+        is_done: Optional[Callable[[BrowserController], Awaitable[bool]]] = None,
+        sandboxed: bool = False,
     ):
+        """
+        Args:
+            prepare: optional hook run once after the browser launches, e.g. to
+                open a benchmark page. If it returns a string, that becomes
+                the goal.
+            is_done: optional check run after every action; when it returns
+                True the run ends as completed. Lets an environment that scores
+                itself (a benchmark page) say the task is over.
+            sandboxed: for local benchmark pages only. Login prompts and
+                approval gates are accepted without a human, and only while the
+                page is served from this machine (127.0.0.1 / localhost). Not
+                reachable from the API.
+        """
         self.task_id = task_id
         self.goal = goal
         self.on_event = on_event
+        self._prepare = prepare
+        self._is_done = is_done
+        self._sandboxed = sandboxed
         self.settings = get_settings()
 
         self.planner = AIPlanner()
@@ -74,6 +99,14 @@ class AgentLoop:
 
         self.history: list[dict] = []
         self.results: list[dict] = []
+        # Wall-clock seconds per phase, one dict per step. Cheap to keep and
+        # the only honest way to say where a slow run spent its time.
+        self.timings: list[dict] = []
+        # Follow-up actions the planner sent with its last decision, run
+        # without asking it again while the page stays put.
+        self._queue: list[dict] = []
+        self._last_action: Optional[str] = None
+        self._last_ok = False
 
         self._cancelled = False
         # A trigger fires once per URL; re-firing on the page the human just
@@ -146,7 +179,12 @@ class AgentLoop:
         try:
             await self.browser.launch()
             register_agent(self.task_id, self, self.browser)
-            await self.browser.start_screencast(self._emit_frame)
+            if self.settings.screencast_enabled:
+                await self.browser.start_screencast(self._emit_frame)
+            if self._prepare:
+                new_goal = await self._prepare(self.browser)
+                if new_goal:
+                    self.goal = new_goal
             await self._emit(
                 0,
                 "browser_launched",
@@ -174,6 +212,7 @@ class AgentLoop:
         last_signature: Optional[str] = None
         repeat_count = 0
         step = 0
+        state = BrowserState()
 
         while step < max_steps:
             if self._cancelled:
@@ -196,33 +235,52 @@ class AgentLoop:
 
             step += 1
 
-            # 2. Observe.
-            state = await self.browser.get_browser_state()
-            interrupted = await self._handle_interruptions(step, state)
-            if self._cancelled:
-                return self._result("cancelled", "Cancelled during observation")
-            if interrupted or not self.control.can_act():
-                # Whatever happened — a CAPTCHA cleared, the human clicked
-                # around — the page has moved on, so this observation cannot be
-                # used to decide anything. Spend the step and look again.
-                continue
+            timing = {"step": step}
+            self.timings.append(timing)
 
-            # 3. Decide.
-            try:
-                decision = await self.planner.decide_next_action(
-                    goal=self.goal,
-                    page_state=state.summary_for_llm(self.settings.max_elements_in_context),
-                    history=self.history,
-                    steps_left=max_steps - step,
-                    extracted_count=len(self.results),
-                )
-            except Exception as e:
-                logger.error("Planner failed", error=str(e)[:300])
-                return self._result("failed", f"Planner failed: {str(e)[:160]}", error=str(e))
+            if self._queue and self._batch_can_continue(state):
+                # The rest of a batch the planner sent with its last decision.
+                # Same page, nothing navigated, so its element ids still hold.
+                decision = self._queue.pop(0)
+                timing["batched"] = True
+            else:
+                self._drop_queue()
+
+                # 2. Observe.
+                t0 = time.perf_counter()
+                state = await self.browser.get_browser_state()
+                interrupted = await self._handle_interruptions(step, state)
+                timing["observe_s"] = time.perf_counter() - t0
+                if self._cancelled:
+                    return self._result("cancelled", "Cancelled during observation")
+                if interrupted or not self.control.can_act():
+                    # Whatever happened — a CAPTCHA cleared, the human clicked
+                    # around — the page has moved on, so this observation cannot be
+                    # used to decide anything. Spend the step and look again.
+                    continue
+
+                # 3. Decide.
+                t0 = time.perf_counter()
+                try:
+                    decision = await self.planner.decide_next_action(
+                        goal=self.goal,
+                        page_state=state.summary_for_llm(self.settings.max_elements_in_context),
+                        history=self.history,
+                        steps_left=max_steps - step,
+                        extracted_count=len(self.results),
+                    )
+                except Exception as e:
+                    logger.error("Planner failed", error=str(e)[:300])
+                    return self._result("failed", f"Planner failed: {str(e)[:160]}", error=str(e))
+
+                timing["decide_s"] = time.perf_counter() - t0
+                self._queue = list(decision.get("then") or [])[: self.settings.max_actions_per_decision - 1]
 
             action = decision["action"]
             params = decision["params"]
             description = decision["description"]
+            timing["action"] = action
+            self._last_ok = False
 
             await self._emit(
                 step,
@@ -273,7 +331,7 @@ class AgentLoop:
                 continue
 
             risk = self.safety.classify(action, params, element, state.current_url)
-            if risk.requires_approval:
+            if risk.requires_approval and not self._in_sandbox(state.current_url):
                 if not await self._get_approval(step, action, description, risk):
                     consecutive_failures += 1
                     if consecutive_failures >= self.settings.max_consecutive_failures:
@@ -281,7 +339,11 @@ class AgentLoop:
                     continue
 
             # 5. Act.
+            t0 = time.perf_counter()
             result = await self.browser.execute(action, params)
+            timing["act_s"] = time.perf_counter() - t0
+            self._last_action = "type_submit" if action == "type" and params.get("submit") else action
+            self._last_ok = bool(result.get("success"))
 
             if not result.get("success"):
                 consecutive_failures += 1
@@ -295,7 +357,9 @@ class AgentLoop:
                 continue
 
             if action == "extract":
+                t0 = time.perf_counter()
                 rows = await self._handle_extraction(step, result.get("content", ""), params)
+                timing["extract_llm_s"] = time.perf_counter() - t0
                 if not rows:
                     # A successful call that found nothing has not advanced the
                     # goal; the planner must be told so it tries elsewhere.
@@ -336,6 +400,10 @@ class AgentLoop:
                 ui_message=None,
             )
 
+            if self._is_done and await self._is_done(self.browser):
+                await self.control.mark_completed()
+                return self._result("completed", "The page reports the task is over")
+
         # Budget exhausted.
         summary = (
             f"Reached the {max_steps}-step limit with {len(self.results)} item(s) collected."
@@ -357,16 +425,16 @@ class AgentLoop:
         """
         url = state.current_url
 
-        captcha_type = await detect_captcha(self.browser.page)
+        captcha_type = await detect_captcha(self.browser.page, state)
         if captcha_type and url not in self._captcha_handled_for:
             self._captcha_handled_for.add(url)
             await self._solve_or_hand_over(step, captcha_type)
             return True
 
-        if url in self._paused_for:
+        if url in self._paused_for or self._in_sandbox(url):
             return False
 
-        trigger = await detect_auto_pause_triggers(self.browser.page)
+        trigger = await detect_auto_pause_triggers(self.browser.page, state)
         if trigger.should_pause:
             self._paused_for.add(url)
             await self.control.pause_for_human()
@@ -383,6 +451,29 @@ class AgentLoop:
             return True
 
         return False
+
+    def _batch_can_continue(self, state: BrowserState) -> bool:
+        """A queued action may run only if nothing since could have moved the page."""
+        if not self._last_ok or self._last_action not in _CHAINABLE_ACTIONS:
+            return False
+        current = getattr(self.browser.page, "url", state.current_url)
+        return not state.current_url or current == state.current_url
+
+    def _drop_queue(self) -> None:
+        if not self._queue:
+            return
+        dropped = ", ".join(d.get("action", "?") for d in self._queue)
+        self.history.append({
+            "action": "batch",
+            "description": "rest of the previous batch",
+            "ok": False,
+            "error": f"not run because the page may have changed ({dropped}); decide again",
+        })
+        self._queue = []
+
+    def _in_sandbox(self, url: str) -> bool:
+        """True only for a sandboxed run on a page served from this machine."""
+        return self._sandboxed and _is_local(url)
 
     async def _solve_or_hand_over(self, step: int, captcha_type: str) -> None:
         """Try the solver API, else wait for the human to click through it."""
@@ -496,11 +587,27 @@ class AgentLoop:
             "results": self.results,
             "summary": summary,
             "steps_executed": len(self.history),
+            "timing": _timing_summary(self.timings),
         }
         if error:
             result["error"] = error
         logger.info("Agent loop finished", task_id=self.task_id, status=status, items=len(self.results))
         return result
+
+
+def _timing_summary(timings: list[dict]) -> dict:
+    """Totals per phase across the run, in seconds."""
+    totals: dict[str, float] = {}
+    for t in timings:
+        for key, value in t.items():
+            if key.endswith("_s"):
+                totals[key] = totals.get(key, 0.0) + value
+    return {k: round(v, 3) for k, v in totals.items()} | {"steps": len(timings)}
+
+
+def _is_local(url: str) -> bool:
+    host = urlparse(url).hostname or ""
+    return host in ("127.0.0.1", "localhost")
 
 
 def _now() -> str:

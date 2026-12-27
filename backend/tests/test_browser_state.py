@@ -96,6 +96,28 @@ def test_summary_respects_the_character_budget():
     assert len(state.summary_for_llm(max_chars=4000)) <= 4000
 
 
+def test_page_text_survives_a_page_full_of_links():
+    state = BrowserState(
+        page_structure=PageStructure(text_preview="Price: $42 for the blue mug"),
+        interactive_elements=[
+            InteractiveElement(element_id=i, tag="a", name="link " * 15) for i in range(200)
+        ],
+    )
+    summary = state.summary_for_llm()
+    assert "Price: $42 for the blue mug" in summary
+    assert len(summary) <= 6000
+
+
+def test_summary_shows_checkbox_state():
+    state = BrowserState(interactive_elements=[
+        InteractiveElement(element_id=0, tag="input", type="checkbox", name="Agree", checked=True),
+        InteractiveElement(element_id=1, tag="input", type="checkbox", name="Spam me", checked=False),
+    ])
+    summary = state.summary_for_llm()
+    assert '"Agree" [checked]' in summary
+    assert '"Spam me" [unchecked]' in summary
+
+
 def test_summary_lists_tabs_only_when_there_are_several():
     one_tab = BrowserState(open_tabs=[TabInfo(tab_id=0, title="Only", active=True)])
     assert "Tabs:" not in one_tab.summary_for_llm()
